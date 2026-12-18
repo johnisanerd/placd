@@ -100,6 +100,7 @@ async def save_jobs(jobs: list, source: str):
 
 async def run_scraper_safe(name, func, *args, **kwargs):
     log.info(f"[{name}] Starting...")
+    success = False
     try:
         if inspect.isclass(func):
             # Instantiate adapter without specific company so it uses seed lists
@@ -109,11 +110,31 @@ async def run_scraper_safe(name, func, *args, **kwargs):
             jobs = await func(*args, **kwargs)
             
         inserted = await save_jobs(jobs, name.lower())
-        log.info(f"[{name}] Fetched {len(jobs)} jobs (Inserted {inserted})")
+        skipped = len(jobs) - inserted
+        log.info(f"[{name}] Fetched: {len(jobs)} jobs")
+        log.info(f"[{name}] Inserted: {inserted} | Skipped: {skipped} | Failed: 0")
+        success = len(jobs) > 0
     except Exception as e:
-        log.info(f"[{name}] FAILED: {e}")
+        log.error(f"[{name}] FAILED: {e}")
+        log.info(f"[{name}] Inserted: 0 | Skipped: 0 | Failed: {len(jobs) if 'jobs' in locals() else 'unknown'}")
+
+    try:
+        from db.retention import record_scrape_result
+        await record_scrape_result(name.lower(), success)
+    except Exception as e:
+        log.error(f"[{name}] Could not record scrape result: {e}")
 
 async def run_scrape(target_source: str = None):
+    from db.connection import engine
+    from db.retention import STORAGE_STOP_SCRAPE_MB, database_size_mb, ensure_retention_schema
+    async with engine.begin() as conn:
+        await ensure_retention_schema(conn)
+        size = await database_size_mb(conn)
+    if size >= STORAGE_STOP_SCRAPE_MB:
+        # The cleanup step that follows frees space, so this must not fail the run yet
+        log.error(f"Skipping scrape: database is {size:.0f} MB, too close to Neon's limit")
+        return
+
     scrapers = {}
     
     def safe_add(name, mod_path, obj_name, args, kwargs):
@@ -147,6 +168,9 @@ async def run_scrape(target_source: str = None):
     
     safe_add("remoteok", "scrapers.remoteok.adapter", "RemoteOkAdapter", [], {})
     safe_add("weworkremotely", "scrapers.weworkremotely.adapter", "WeWorkRemotelyAdapter", [], {})
+    safe_add("indeed", "scrapers.indeed.adapter", "IndeedAdapter", [], {})
+    safe_add("ycombinator", "scrapers.ycombinator.adapter", "YCombinatorAdapter", [], {})
+    safe_add("cutshort", "scrapers.cutshort.adapter", "CutshortAdapter", [], {})
     
     # Opportunities needs a wrapper
     try:
@@ -169,16 +193,57 @@ async def run_scrape(target_source: str = None):
     
     await print_quality_report()
 
+async def review_reports(restore_id: str = None, reject_id: str = None):
+    """Lists jobs hidden by user reports, or settles one of them."""
+    from db.connection import engine
+    from db.retention import ensure_retention_schema
+    async with engine.begin() as conn:
+        await ensure_retention_schema(conn)
+        if restore_id:
+            await conn.execute(text("UPDATE jobs SET status = 'active' WHERE id = :id AND status = 'under_review'"), {"id": restore_id})
+            await conn.execute(text("DELETE FROM job_reports WHERE job_id = :id"), {"id": restore_id})
+            print(f"Restored {restore_id}")
+            return
+        if reject_id:
+            await conn.execute(text("UPDATE jobs SET is_spam = TRUE, spam_reason = 'confirmed_by_review', status = 'expired' WHERE id = :id"), {"id": reject_id})
+            print(f"Removed {reject_id}")
+            return
+        rows = (await conn.execute(text("""
+            SELECT j.id, j.title, j.company_name, j.apply_url, COUNT(r.job_id) AS reports
+            FROM jobs j LEFT JOIN job_reports r ON r.job_id = j.id AND r.reason = 'scam'
+            WHERE j.status = 'under_review'
+            GROUP BY j.id, j.title, j.company_name, j.apply_url
+            ORDER BY reports DESC
+        """))).fetchall()
+    print(f"{len(rows)} jobs waiting for review")
+    for row in rows:
+        print(f"{row.id} | {row.reports} reports | {row.title} | {row.company_name} | {row.apply_url}")
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("action", help="Action to run (e.g. scrape)")
     parser.add_argument("--source", help="Run specific scraper")
+    parser.add_argument("--dry-run", action="store_true", help="cleanup: report only, change nothing")
+    parser.add_argument("--trim-only", action="store_true", help="cleanup: shrink details, delete nothing")
+    parser.add_argument("--compact", action="store_true", help="cleanup: return freed space to Neon")
+    parser.add_argument("--restore", help="review-reports: put a reported job back on the site")
+    parser.add_argument("--reject", help="review-reports: remove a reported job for good")
     args = parser.parse_args()
     
     if args.action == "scrape":
         if sys.platform == "win32":
             asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
         asyncio.run(run_scrape(args.source))
+    elif args.action == "cleanup":
+        if sys.platform == "win32":
+            asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
+        from db.retention import run_cleanup
+        asyncio.run(run_cleanup(args.dry_run, args.trim_only, args.compact))
+    elif args.action == "review-reports":
+        if sys.platform == "win32":
+            asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
+        asyncio.run(review_reports(args.restore, args.reject))
 
 if __name__ == "__main__":
     main()

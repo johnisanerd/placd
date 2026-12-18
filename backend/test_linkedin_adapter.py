@@ -113,7 +113,7 @@ def test_apify_path_calls_live_actor_and_maps_fields(monkeypatch):
                 "keyword": "software engineer",
                 "location": "India",
                 "timeRange": "past-day",
-                "maxJobs": 100,
+                "maxJobs": 500,
             },
         )
     ]

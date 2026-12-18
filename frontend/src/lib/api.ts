@@ -21,6 +21,7 @@ export interface Job {
   is_remote?: boolean | number;
   is_student_eligible?: boolean;
   description?: string | null;
+  description_preview?: string | null;
   apply_url: string;
   created_at?: string;
   posted_at?: string;
@@ -35,6 +36,18 @@ export interface Job {
   last_date?: string | null;
   trust_score?: number;
   company_tier?: number;
+  duration_months?: number | null;
+  applicants?: number | null;
+  chance?: {
+    level: 'strong' | 'good' | 'stretch';
+    label: string;
+    reasons: string[];
+  };
+  trust?: {
+    verified: boolean;
+    reasons: string[];
+    warnings: string[];
+  };
 }
 
 export interface JobSearchResponse {
@@ -75,6 +88,14 @@ export interface SearchFilters {
   visa_sponsorship?: boolean;
   equity?: boolean;
   student_mode?: boolean;
+  filter?: string;
+  country?: string;
+  verified_only?: boolean;
+  paid_only?: boolean;
+  max_duration_months?: number;
+  interest?: string;
+  include_related?: boolean;
+  small_companies?: boolean;
 }
 
 export interface CalendarEvent {
@@ -123,7 +144,7 @@ export const api = {
       const { data } = await apiClient.get(`/jobs/${id}`);
       return data;
     },
-    report: async (id: string, reason: string): Promise<{ message: string }> => {
+    report: async (id: string, reason: 'scam' | 'dead_link'): Promise<{ message: string }> => {
       const { data } = await apiClient.post(`/jobs/${id}/report`, { reason });
       return data;
     },
